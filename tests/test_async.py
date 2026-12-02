@@ -373,6 +373,83 @@ async def test_cumulative_budget_still_trips_on_js_time() -> None:
                 await ctx.eval_async("while (true) {}", module=False)
 
 
+_SPIN_AFTER_HOST_CALL = [
+    "await nap(); while (true) {}",
+    "await nap(); try { while (true) {} } finally {}",
+    # Another host call is still in flight when the budget runs out.
+    "const p = slow(); await nap(); while (true) {}",
+    # Two continuations of one host call are both cut off in the same drain.
+    "const p = nap(); await Promise.all(["
+    "(async () => { await p; while (true) {} })(),"
+    "(async () => { await p; while (true) {} })()])",
+]
+
+
+@pytest.mark.parametrize("code", _SPIN_AFTER_HOST_CALL)
+async def test_budget_trips_as_timeout_after_host_call(code: str) -> None:
+    """JS that runs out the budget after an awaited host call runs as a
+    pending job, and the cut-off job leaves the promise pending. That raises
+    TimeoutError, not DeadlockError, without waiting on in-flight host calls,
+    and the context stays usable."""
+    from quickjs_rs import TimeoutError as _TimeoutError
+
+    with Runtime() as rt:
+        with rt.new_context(timeout=0.1) as ctx:
+
+            async def nap() -> None:
+                await asyncio.sleep(0.01)
+
+            async def slow() -> None:
+                await asyncio.sleep(5)
+
+            ctx.register("nap", nap)
+            ctx.register("slow", slow)
+
+            start = time.monotonic()
+            with pytest.raises(_TimeoutError):
+                await ctx.eval_async(code)
+            assert time.monotonic() - start < 2
+            assert await ctx.eval_async("1 + 1") == 2
+
+
+async def test_await_promise_trips_as_timeout_after_host_call() -> None:
+    """Same as above when Handle.await_promise drives a returned promise."""
+    from quickjs_rs import TimeoutError as _TimeoutError
+
+    with Runtime() as rt:
+        with rt.new_context(timeout=0.1) as ctx:
+
+            async def nap() -> None:
+                await asyncio.sleep(0.01)
+
+            ctx.register("nap", nap)
+
+            handle = await ctx.eval_handle_async(
+                "(async () => { await nap(); while (true) {} })()"
+            )
+            try:
+                with pytest.raises(_TimeoutError):
+                    await handle.await_promise()
+            finally:
+                handle.dispose()
+            assert await ctx.eval_async("1 + 1") == 2
+
+
+async def test_settled_promise_wins_over_a_cut_off_stray_job() -> None:
+    """A stray job cut off in the same drain that settles the top-level
+    promise does not replace its result."""
+    with Runtime() as rt:
+        with rt.new_context(timeout=0.1) as ctx:
+
+            async def nap() -> None:
+                await asyncio.sleep(0.01)
+
+            ctx.register("nap", nap)
+
+            code = "const p = nap(); p.then(() => { while (true) {} }); await p; 'done'"
+            assert await ctx.eval_async(code) == "done"
+
+
 _RUNAWAY_MARSHALING = [
     "({get x() { while (true) {} }})",
     "Object.create({toJSON() { while (true) {} }})",

@@ -114,6 +114,7 @@ loop:
     state = promise_state(result)
     if fulfilled: return promise_result(result)
     if rejected:  classify the reason and raise
+    if the deadline has passed: raise TimeoutError   # a callback was cut off, or the budget ran out
     if no async host call is in flight: raise DeadlockError
     clear the deadline, wait for a host call to finish, then extend the deadline by the time waited
 ```

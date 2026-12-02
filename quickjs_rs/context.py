@@ -778,7 +778,10 @@ class Context:
                                 finally:
                                     reason_handle.dispose()
 
-                            # Step 5/6: pending.
+                            # Step 5/6: pending. A job cut off by the deadline
+                            # leaves its promise pending, so check that first.
+                            if time.monotonic() >= deadline:
+                                raise TimeoutError("eval_async exceeded its deadline")
                             if not self._pending_tasks:
                                 if self._failed_settles:
                                     # A host call completed but its result could not be delivered
@@ -823,9 +826,6 @@ class Context:
                                 deadline += time.monotonic() - wait_start
                                 self._runtime._deadline = deadline
                             event.clear()
-
-                            if time.monotonic() >= deadline:
-                                raise TimeoutError("eval_async exceeded its deadline")
                     except asyncio.CancelledError:
                         cancelled = True
                         self._reject_pending_with_cancellation()
