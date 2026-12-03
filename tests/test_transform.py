@@ -32,13 +32,25 @@ def test_source_kind_is_explicit_host_policy_not_filename() -> None:
 def test_top_level_const_to_var_rewrites_only_top_level_declarations() -> None:
     source = """
 const a = 1;
+let c, d = 3;
+let { e, f: [g] } = o;
+class K extends B { m() { return K; } }
 {
   const nested = 2;
+  let nestedLet = 2;
+  class Nested {}
 }
+for (let i = 0; i < 1; i++) {}
+for (const k of ks) {}
 export const b = 3;
+export let x = 4;
+export class Exported {}
 function f() {
   const local = 4;
+  let localLet = 4;
+  class Local {}
 }
+using r = open();
 """
 
     transformed = transform_module_source(
@@ -48,9 +60,46 @@ function f() {
     )
 
     assert "var a = 1;" in transformed
+    # A `let` with no initializer starts at undefined, as `let` does.
+    assert "var c = void 0, d = 3;" in transformed
+    assert "var { e, f: [g] } = o;" in transformed
+    assert "var K = class K extends B {" in transformed
+    assert "return K;" in transformed
     assert "export var b = 3;" in transformed
+    assert "export var x = 4;" in transformed
+    assert "export var Exported = class Exported {};" in transformed
     assert "const nested = 2;" in transformed
+    assert "let nestedLet = 2;" in transformed
+    assert "class Nested {}" in transformed
+    assert "for (let i = 0;" in transformed
+    assert "for (const k of ks)" in transformed
     assert "const local = 4;" in transformed
+    assert "let localLet = 4;" in transformed
+    assert "class Local {}" in transformed
+    assert "using r = open();" in transformed
+
+
+def test_top_level_const_to_var_keeps_classes_without_a_var_form() -> None:
+    default_export = transform_module_source(
+        "plain.js", "export default class K {}", flags=FLAG_TOP_LEVEL_CONST_TO_VAR
+    )
+    kept_types = transform_source(
+        "model.ts",
+        "abstract class A {}\ndeclare class D {}",
+        flags=SourceTransform.TOP_LEVEL_CONST_TO_VAR | SourceTransform.SOURCE_TS,
+    )
+    stripped = transform_source(
+        "model.ts",
+        "abstract class A { abstract m(): void; }",
+        flags=SourceTransform.TOP_LEVEL_CONST_TO_VAR
+        | SourceTransform.SOURCE_TS
+        | SourceTransform.STRIP_TYPESCRIPT,
+    )
+
+    assert "export default class K {}" in default_export
+    assert "abstract class A {}" in kept_types
+    assert "declare class D {}" in kept_types
+    assert "var A = class A {};" in stripped
 
 
 def test_public_transform_source_exposes_top_level_const_rewriter() -> None:
