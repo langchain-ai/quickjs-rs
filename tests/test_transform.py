@@ -1,3 +1,5 @@
+import pytest
+
 from quickjs_rs import (
     Runtime,
     SourceTransform,
@@ -83,6 +85,29 @@ def test_runtime_transform_flags_apply_to_eval() -> None:
             ctx.eval("const runtimeEvalValue = 11;")
 
             assert ctx.eval("globalThis.runtimeEvalValue") == 11
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ("const v = 1; v", "const v = 2; v"),
+        ("let v = 1; v", "let v = 2; v"),
+        ("class K { static n = 1; } K.n", "class K { static n = 2; } K.n"),
+    ],
+    ids=["const", "let", "class"],
+)
+def test_later_eval_can_redeclare_top_level_binding(first: str, second: str) -> None:
+    with Runtime(transform_flags=SourceTransform.TOP_LEVEL_CONST_TO_VAR) as rt:
+        with rt.new_context() as ctx:
+            assert ctx.eval(first) == 1
+            snapshot = ctx.create_snapshot()
+
+            assert ctx.eval(second) == 2
+
+            with rt.new_context() as restored:
+                rt.restore_snapshot(snapshot, restored)
+
+                assert restored.eval(second) == 2
 
 
 def test_eval_transform_flags_override_runtime_policy() -> None:

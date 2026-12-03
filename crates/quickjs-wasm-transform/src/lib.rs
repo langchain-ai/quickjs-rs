@@ -10,8 +10,12 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 
-use oxc_allocator::Allocator;
-use oxc_ast::ast::{Declaration, Program, Statement, VariableDeclarationKind};
+use oxc_allocator::{Allocator, Box, TakeIn};
+use oxc_ast::ast::{
+    Class, ClassType, Declaration, Expression, Program, Statement, VariableDeclaration,
+    VariableDeclarationKind,
+};
+use oxc_ast::{AstBuilder, NONE};
 use oxc_codegen::{Codegen, CodegenOptions};
 use oxc_parser::Parser;
 use oxc_semantic::SemanticBuilder;
@@ -124,7 +128,7 @@ fn transform_module_source(
         run_typescript_transform(&allocator, name, &mut program)?;
     }
     if config.top_level_const_to_var {
-        rewrite_top_level_const_to_var(&mut program);
+        rewrite_top_level_declarations_to_var(&allocator, &mut program);
     }
 
     Ok(Some(codegen(&program)))
@@ -197,28 +201,81 @@ fn run_typescript_transform<'a>(
     Ok(())
 }
 
-fn rewrite_top_level_const_to_var(program: &mut Program<'_>) {
+/// Turns each top-level `const`, `let` and named `class` declaration into a
+/// `var` declaration, so a later script on the same global object can declare
+/// the name again. Declarations in blocks, loops and functions keep their kind.
+fn rewrite_top_level_declarations_to_var<'a>(allocator: &'a Allocator, program: &mut Program<'a>) {
+    let ast = AstBuilder::new(allocator);
     for statement in &mut program.body {
         match statement {
             Statement::VariableDeclaration(declaration) => {
-                rewrite_const_declaration_kind(&mut declaration.kind);
+                rewrite_lexical_declaration_kind(declaration);
             }
-            Statement::ExportNamedDeclaration(declaration) => {
-                if let Some(Declaration::VariableDeclaration(variable)) =
-                    declaration.declaration.as_mut()
-                {
-                    rewrite_const_declaration_kind(&mut variable.kind);
+            Statement::ClassDeclaration(class) if is_rewritable_class(class) => {
+                let class = class.take_in_box(allocator);
+                *statement = Statement::VariableDeclaration(class_to_var(ast, class));
+            }
+            Statement::ExportNamedDeclaration(export) => match export.declaration.as_mut() {
+                Some(Declaration::VariableDeclaration(declaration)) => {
+                    rewrite_lexical_declaration_kind(declaration);
                 }
-            }
+                Some(Declaration::ClassDeclaration(class)) if is_rewritable_class(class) => {
+                    let class = class.take_in_box(allocator);
+                    export.declaration =
+                        Some(Declaration::VariableDeclaration(class_to_var(ast, class)));
+                }
+                _ => {}
+            },
             _ => {}
         }
     }
 }
 
-fn rewrite_const_declaration_kind(kind: &mut VariableDeclarationKind) {
-    if *kind == VariableDeclarationKind::Const {
-        *kind = VariableDeclarationKind::Var;
+/// Rewrites `const` and `let`. `using` and `await using` keep their kind:
+/// as `var` they would no longer dispose their value.
+fn rewrite_lexical_declaration_kind(declaration: &mut VariableDeclaration<'_>) {
+    if !matches!(
+        declaration.kind,
+        VariableDeclarationKind::Const | VariableDeclarationKind::Let
+    ) {
+        return;
     }
+    declaration.kind = VariableDeclarationKind::Var;
+    for declarator in &mut declaration.declarations {
+        declarator.kind = VariableDeclarationKind::Var;
+    }
+}
+
+/// A TypeScript `declare class` emits no code and an `abstract class` has no
+/// expression form, so both stay declarations.
+fn is_rewritable_class(class: &Class<'_>) -> bool {
+    class.id.is_some() && !class.declare && !class.r#abstract
+}
+
+/// `class K {}` becomes `var K = class K {}`. The class expression keeps its
+/// name, so `K.name` and references to `K` inside the body are unchanged.
+fn class_to_var<'a>(
+    ast: AstBuilder<'a>,
+    mut class: Box<'a, Class<'a>>,
+) -> Box<'a, VariableDeclaration<'a>> {
+    let span = class.span;
+    let id = class.id.as_ref().expect("rewritable classes are named");
+    let binding = ast.binding_pattern_binding_identifier(id.span, id.name);
+    class.r#type = ClassType::ClassExpression;
+    let declarator = ast.variable_declarator(
+        span,
+        VariableDeclarationKind::Var,
+        binding,
+        NONE,
+        Some(Expression::ClassExpression(class)),
+        false,
+    );
+    ast.alloc_variable_declaration(
+        span,
+        VariableDeclarationKind::Var,
+        ast.vec1(declarator),
+        false,
+    )
 }
 
 fn codegen(program: &Program<'_>) -> String {
@@ -241,5 +298,102 @@ where
         format!("{prefix} in {name}")
     } else {
         format!("{prefix} in {name}: {}", messages.join("; "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rewrite(source: &str) -> String {
+        rewrite_with(source, FLAG_TOP_LEVEL_CONST_TO_VAR)
+    }
+
+    fn rewrite_with(source: &str, flags: u32) -> String {
+        match transform_module_source("eval.js", source, flags) {
+            Ok(Some(code)) => code,
+            Ok(None) => panic!("transform left the source unchanged"),
+            Err(err) => panic!("transform failed: {}", err.message),
+        }
+    }
+
+    #[test]
+    fn rewrites_top_level_const_and_let_to_var() {
+        let code = rewrite("const a = 1, b = 2;\nlet c, d = 3;\nlet { e, f: [g] } = o;");
+        assert!(code.contains("var a = 1, b = 2;"), "{code}");
+        assert!(code.contains("var c, d = 3;"), "{code}");
+        assert!(code.contains("var { e, f: [g] } = o;"), "{code}");
+    }
+
+    #[test]
+    fn rewrites_exported_const_and_let_to_var() {
+        let code = rewrite("export const a = 1;\nexport let b = 2;");
+        assert!(code.contains("export var a = 1;"), "{code}");
+        assert!(code.contains("export var b = 2;"), "{code}");
+    }
+
+    #[test]
+    fn rewrites_top_level_class_to_named_class_expression() {
+        let code = rewrite("class K extends B { m() { return K; } }");
+        assert!(code.starts_with("var K = class K extends B {"), "{code}");
+        assert!(code.contains("return K;"), "{code}");
+    }
+
+    #[test]
+    fn rewrites_exported_class_to_var() {
+        let code = rewrite("export class K {}");
+        assert!(code.contains("export var K = class K {};"), "{code}");
+    }
+
+    #[test]
+    fn keeps_export_default_class() {
+        let code = rewrite("export default class K {}");
+        assert!(code.contains("export default class K {}"), "{code}");
+    }
+
+    #[test]
+    fn keeps_declarations_in_blocks() {
+        let code = rewrite("{ const a = 1; let b = 2; class K {} }");
+        assert!(code.contains("const a = 1;"), "{code}");
+        assert!(code.contains("let b = 2;"), "{code}");
+        assert!(code.contains("class K {}"), "{code}");
+        assert!(!code.contains("var"), "{code}");
+    }
+
+    #[test]
+    fn keeps_loop_let() {
+        let code = rewrite("for (let i = 0; i < 1; i++) {}\nfor (const k of ks) {}");
+        assert!(code.contains("for (let i = 0;"), "{code}");
+        assert!(code.contains("for (const k of ks)"), "{code}");
+    }
+
+    #[test]
+    fn keeps_declarations_in_functions() {
+        let code = rewrite("function f() { let a = 1; const b = 2; class K {} }");
+        assert!(code.contains("let a = 1;"), "{code}");
+        assert!(code.contains("const b = 2;"), "{code}");
+        assert!(code.contains("class K {}"), "{code}");
+        assert!(!code.contains("var"), "{code}");
+    }
+
+    #[test]
+    fn keeps_using_declarations() {
+        let code = rewrite("using r = open();");
+        assert!(code.contains("using r = open();"), "{code}");
+    }
+
+    #[test]
+    fn rewrites_abstract_class_once_typescript_is_stripped() {
+        let flags = FLAG_TOP_LEVEL_CONST_TO_VAR | FLAG_SOURCE_TS | FLAG_STRIP_TYPESCRIPT;
+        let code = rewrite_with("abstract class A { abstract m(): void; }", flags);
+        assert!(code.contains("var A = class A {};"), "{code}");
+    }
+
+    #[test]
+    fn keeps_typescript_only_classes_when_types_are_kept() {
+        let flags = FLAG_TOP_LEVEL_CONST_TO_VAR | FLAG_SOURCE_TS;
+        let code = rewrite_with("abstract class A {}\ndeclare class D {}", flags);
+        assert!(code.contains("abstract class A {}"), "{code}");
+        assert!(code.contains("declare class D {}"), "{code}");
     }
 }
