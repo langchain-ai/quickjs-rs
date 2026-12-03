@@ -194,7 +194,7 @@ A TypeScript syntax error raises `JSError` with the name `SyntaxError` before an
 | `SOURCE_TS` | Parse the source as TypeScript. |
 | `SOURCE_TSX` | Parse the source as TSX. |
 | `STRIP_TYPESCRIPT` | Erase types and lower TypeScript-only syntax. |
-| `TOP_LEVEL_CONST_TO_VAR` | Rewrite top-level `const` and `let` to `var`, and a top-level `class K {}` to `var K = class K {}`, so each binding becomes a property of `globalThis` and a later eval can declare it again. Declarations in blocks, loops and functions are unchanged, as are `using` and `export default class`. |
+| `TOP_LEVEL_CONST_TO_VAR` | Rewrite top-level `const` and `let` to `var`, and a top-level `class K {}` to `var K = class K {}`. In eval code each binding becomes a property of `globalThis`, so a later eval can declare it again; in a module the bindings stay module-scoped. A rewritten binding has no temporal dead zone: reading it before its declaration gives `undefined` instead of throwing. Duplicate top-level declarations within one source, such as `let a = 1; let a = 2;`, no longer throw; the last one wins. Declarations in blocks, loops and functions are unchanged, as are `using` and `export default class`. |
 | `NONE` | No transform. |
 
 quickjs-rs uses the first of these that is set:

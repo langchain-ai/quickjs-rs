@@ -88,26 +88,37 @@ def test_runtime_transform_flags_apply_to_eval() -> None:
 
 
 @pytest.mark.parametrize(
-    ("first", "second"),
+    ("first", "second", "expected"),
     [
-        ("const v = 1; v", "const v = 2; v"),
-        ("let v = 1; v", "let v = 2; v"),
-        ("class K { static n = 1; } K.n", "class K { static n = 2; } K.n"),
+        ("const v = 1; v", "const v = 2; v", 2),
+        ("let v = 1; v", "let v = 2; v", 2),
+        ("let v = 1; v", "let v; v", None),
+        ("class K { static n = 1; } K.n", "class K { static n = 2; } K.n", 2),
     ],
-    ids=["const", "let", "class"],
+    ids=["const", "let", "let-without-initializer", "class"],
 )
-def test_later_eval_can_redeclare_top_level_binding(first: str, second: str) -> None:
+def test_later_eval_can_redeclare_top_level_binding(
+    first: str, second: str, expected: int | None
+) -> None:
     with Runtime(transform_flags=SourceTransform.TOP_LEVEL_CONST_TO_VAR) as rt:
         with rt.new_context() as ctx:
             assert ctx.eval(first) == 1
             snapshot = ctx.create_snapshot()
 
-            assert ctx.eval(second) == 2
+            assert ctx.eval(second) == expected
 
             with rt.new_context() as restored:
                 rt.restore_snapshot(snapshot, restored)
 
-                assert restored.eval(second) == 2
+                assert restored.eval(second) == expected
+
+
+async def test_later_eval_async_can_redeclare_top_level_let() -> None:
+    with Runtime(transform_flags=SourceTransform.TOP_LEVEL_CONST_TO_VAR) as rt:
+        with rt.new_context() as ctx:
+            assert await ctx.eval_async("let v = await Promise.resolve(1); v") == 1
+
+            assert await ctx.eval_async("let v = await Promise.resolve(2); v") == 2
 
 
 def test_eval_transform_flags_override_runtime_policy() -> None:

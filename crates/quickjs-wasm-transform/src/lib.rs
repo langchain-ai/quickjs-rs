@@ -209,7 +209,7 @@ fn rewrite_top_level_declarations_to_var<'a>(allocator: &'a Allocator, program: 
     for statement in &mut program.body {
         match statement {
             Statement::VariableDeclaration(declaration) => {
-                rewrite_lexical_declaration_kind(declaration);
+                rewrite_lexical_declaration_kind(ast, declaration);
             }
             Statement::ClassDeclaration(class) if is_rewritable_class(class) => {
                 let class = class.take_in_box(allocator);
@@ -217,7 +217,7 @@ fn rewrite_top_level_declarations_to_var<'a>(allocator: &'a Allocator, program: 
             }
             Statement::ExportNamedDeclaration(export) => match export.declaration.as_mut() {
                 Some(Declaration::VariableDeclaration(declaration)) => {
-                    rewrite_lexical_declaration_kind(declaration);
+                    rewrite_lexical_declaration_kind(ast, declaration);
                 }
                 Some(Declaration::ClassDeclaration(class)) if is_rewritable_class(class) => {
                     let class = class.take_in_box(allocator);
@@ -233,7 +233,13 @@ fn rewrite_top_level_declarations_to_var<'a>(allocator: &'a Allocator, program: 
 
 /// Rewrites `const` and `let`. `using` and `await using` keep their kind:
 /// as `var` they would no longer dispose their value.
-fn rewrite_lexical_declaration_kind(declaration: &mut VariableDeclaration<'_>) {
+///
+/// `let x;` becomes `var x = void 0;`: a bare `var x;` would keep the value an
+/// earlier script gave `x`, where `let x;` starts it at `undefined`.
+fn rewrite_lexical_declaration_kind<'a>(
+    ast: AstBuilder<'a>,
+    declaration: &mut VariableDeclaration<'a>,
+) {
     if !matches!(
         declaration.kind,
         VariableDeclarationKind::Const | VariableDeclarationKind::Let
@@ -243,6 +249,9 @@ fn rewrite_lexical_declaration_kind(declaration: &mut VariableDeclaration<'_>) {
     declaration.kind = VariableDeclarationKind::Var;
     for declarator in &mut declaration.declarations {
         declarator.kind = VariableDeclarationKind::Var;
+        if declarator.init.is_none() && declarator.id.is_binding_identifier() {
+            declarator.init = Some(ast.void_0(declarator.span));
+        }
     }
 }
 
@@ -321,8 +330,14 @@ mod tests {
     fn rewrites_top_level_const_and_let_to_var() {
         let code = rewrite("const a = 1, b = 2;\nlet c, d = 3;\nlet { e, f: [g] } = o;");
         assert!(code.contains("var a = 1, b = 2;"), "{code}");
-        assert!(code.contains("var c, d = 3;"), "{code}");
+        assert!(code.contains("var c = void 0, d = 3;"), "{code}");
         assert!(code.contains("var { e, f: [g] } = o;"), "{code}");
+    }
+
+    #[test]
+    fn initializes_uninitialized_let_to_undefined() {
+        let code = rewrite("let a, b = 1;");
+        assert!(code.contains("var a = void 0, b = 1;"), "{code}");
     }
 
     #[test]
