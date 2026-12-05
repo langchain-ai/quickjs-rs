@@ -194,7 +194,7 @@ A TypeScript syntax error raises `JSError` with the name `SyntaxError` before an
 | `SOURCE_TS` | Parse the source as TypeScript. |
 | `SOURCE_TSX` | Parse the source as TSX. |
 | `STRIP_TYPESCRIPT` | Erase types and lower TypeScript-only syntax. |
-| `TOP_LEVEL_CONST_TO_VAR` | Rewrite top-level `const` to `var`, so the binding becomes a property of `globalThis`. |
+| `TOP_LEVEL_CONST_TO_VAR` | Rewrite top-level `const`, `let` and `class` to `var`, so a later eval can declare the same name again. Rewritten bindings lose the temporal dead zone. |
 | `NONE` | No transform. |
 
 quickjs-rs uses the first of these that is set:

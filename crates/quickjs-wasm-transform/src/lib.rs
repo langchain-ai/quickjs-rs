@@ -10,8 +10,12 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 
-use oxc_allocator::Allocator;
-use oxc_ast::ast::{Declaration, Program, Statement, VariableDeclarationKind};
+use oxc_allocator::{Allocator, Box, TakeIn};
+use oxc_ast::ast::{
+    Class, ClassType, Declaration, Expression, Program, Statement, VariableDeclaration,
+    VariableDeclarationKind,
+};
+use oxc_ast::{AstBuilder, NONE};
 use oxc_codegen::{Codegen, CodegenOptions};
 use oxc_parser::Parser;
 use oxc_semantic::SemanticBuilder;
@@ -124,7 +128,7 @@ fn transform_module_source(
         run_typescript_transform(&allocator, name, &mut program)?;
     }
     if config.top_level_const_to_var {
-        rewrite_top_level_const_to_var(&mut program);
+        rewrite_top_level_declarations_to_var(&allocator, &mut program);
     }
 
     Ok(Some(codegen(&program)))
@@ -197,28 +201,90 @@ fn run_typescript_transform<'a>(
     Ok(())
 }
 
-fn rewrite_top_level_const_to_var(program: &mut Program<'_>) {
+/// Turns each top-level `const`, `let` and named `class` declaration into a
+/// `var` declaration, so a later script on the same global object can declare
+/// the name again. Declarations in blocks, loops and functions keep their kind.
+fn rewrite_top_level_declarations_to_var<'a>(allocator: &'a Allocator, program: &mut Program<'a>) {
+    let ast = AstBuilder::new(allocator);
     for statement in &mut program.body {
         match statement {
             Statement::VariableDeclaration(declaration) => {
-                rewrite_const_declaration_kind(&mut declaration.kind);
+                rewrite_lexical_declaration_kind(ast, declaration);
             }
-            Statement::ExportNamedDeclaration(declaration) => {
-                if let Some(Declaration::VariableDeclaration(variable)) =
-                    declaration.declaration.as_mut()
-                {
-                    rewrite_const_declaration_kind(&mut variable.kind);
+            Statement::ClassDeclaration(class) if is_rewritable_class(class) => {
+                let class = class.take_in_box(allocator);
+                *statement = Statement::VariableDeclaration(class_to_var(ast, class));
+            }
+            Statement::ExportNamedDeclaration(export) => match export.declaration.as_mut() {
+                Some(Declaration::VariableDeclaration(declaration)) => {
+                    rewrite_lexical_declaration_kind(ast, declaration);
                 }
-            }
+                Some(Declaration::ClassDeclaration(class)) if is_rewritable_class(class) => {
+                    let class = class.take_in_box(allocator);
+                    export.declaration =
+                        Some(Declaration::VariableDeclaration(class_to_var(ast, class)));
+                }
+                _ => {}
+            },
             _ => {}
         }
     }
 }
 
-fn rewrite_const_declaration_kind(kind: &mut VariableDeclarationKind) {
-    if *kind == VariableDeclarationKind::Const {
-        *kind = VariableDeclarationKind::Var;
+/// Rewrites `const` and `let`. `using` and `await using` keep their kind:
+/// as `var` they would no longer dispose their value.
+///
+/// `let x;` becomes `var x = void 0;`: a bare `var x;` would keep the value an
+/// earlier script gave `x`, where `let x;` starts it at `undefined`.
+fn rewrite_lexical_declaration_kind<'a>(
+    ast: AstBuilder<'a>,
+    declaration: &mut VariableDeclaration<'a>,
+) {
+    if !matches!(
+        declaration.kind,
+        VariableDeclarationKind::Const | VariableDeclarationKind::Let
+    ) {
+        return;
     }
+    declaration.kind = VariableDeclarationKind::Var;
+    for declarator in &mut declaration.declarations {
+        declarator.kind = VariableDeclarationKind::Var;
+        if declarator.init.is_none() && declarator.id.is_binding_identifier() {
+            declarator.init = Some(ast.void_0(declarator.span));
+        }
+    }
+}
+
+/// A TypeScript `declare class` emits no code and an `abstract class` has no
+/// expression form, so both stay declarations.
+fn is_rewritable_class(class: &Class<'_>) -> bool {
+    class.id.is_some() && !class.declare && !class.r#abstract
+}
+
+/// `class K {}` becomes `var K = class K {}`. The class expression keeps its
+/// name, so `K.name` and references to `K` inside the body are unchanged.
+fn class_to_var<'a>(
+    ast: AstBuilder<'a>,
+    mut class: Box<'a, Class<'a>>,
+) -> Box<'a, VariableDeclaration<'a>> {
+    let span = class.span;
+    let id = class.id.as_ref().expect("rewritable classes are named");
+    let binding = ast.binding_pattern_binding_identifier(id.span, id.name);
+    class.r#type = ClassType::ClassExpression;
+    let declarator = ast.variable_declarator(
+        span,
+        VariableDeclarationKind::Var,
+        binding,
+        NONE,
+        Some(Expression::ClassExpression(class)),
+        false,
+    );
+    ast.alloc_variable_declaration(
+        span,
+        VariableDeclarationKind::Var,
+        ast.vec1(declarator),
+        false,
+    )
 }
 
 fn codegen(program: &Program<'_>) -> String {
