@@ -174,3 +174,47 @@ async def test_async_host_raised_jserror_reaches_js_unsanitized() -> None:
                 await ctx.eval_async("await lookup()")
             assert type(excinfo.value) is JSError
             assert (excinfo.value.name, excinfo.value.message) == ("Error", "timed out")
+
+
+class _Interrupt(Exception):
+    """Stands in for a framework control-flow signal (e.g. GraphInterrupt)."""
+
+
+def test_propagate_exception_survives_js_catch() -> None:
+    with Runtime() as rt:
+        with rt.new_context(propagate=(_Interrupt,)) as ctx:
+            @ctx.function
+            def pause() -> None:
+                raise _Interrupt("approve?")
+
+            with pytest.raises(_Interrupt, match="approve"):
+                ctx.eval("try { pause() } catch (e) {} 'done'")
+            # Cleared once raised: the next eval is unaffected.
+            assert ctx.eval("1 + 1") == 2
+
+
+async def test_async_propagate_exception_survives_js_catch() -> None:
+    with Runtime() as rt:
+        with rt.new_context(propagate=(_Interrupt,)) as ctx:
+            async def pause() -> None:
+                raise _Interrupt("approve?")
+
+            ctx.register("pause", pause)
+            for code in (
+                "try { await pause() } catch (e) {} 'done'",
+                "await pause().catch(() => {}); 'done'",
+                "await Promise.allSettled([pause()]); 'done'",
+                "try { await pause() } catch (e) { throw new Error('other') }",
+            ):
+                with pytest.raises(_Interrupt, match="approve"):
+                    await ctx.eval_async(code)
+
+
+async def test_caught_host_error_not_in_propagate_stays_caught() -> None:
+    with Runtime() as rt:
+        with rt.new_context(propagate=(_Interrupt,)) as ctx:
+            async def fail() -> None:
+                raise KeyError("missing")
+
+            ctx.register("fail", fail)
+            assert await ctx.eval_async("try { await fail() } catch (e) {} 'done'") == "done"

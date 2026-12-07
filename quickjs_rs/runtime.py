@@ -103,12 +103,21 @@ class Runtime:
         raw = self._engine_rt.memory_usage()
         return {str(k): int(v) for k, v in raw.items()}
 
-    def new_context(self, *, timeout: float = 5.0) -> Any:
+    def new_context(
+        self,
+        *,
+        timeout: float = 5.0,
+        propagate: tuple[type[BaseException], ...] = (),
+    ) -> Any:
+        """Create a Context. ``propagate`` lists host exception types that
+        always end the eval: the first one a host fn raises is re-raised
+        when the eval returns, even if JS caught the rejection.
+        """
         if self._closed:
             raise QuickJSError("runtime is closed")
         from quickjs_rs.context import Context
 
-        ctx = Context(self, timeout=timeout)
+        ctx = Context(self, timeout=timeout, propagate=propagate)
         self._contexts.append(ctx)
         return ctx
 

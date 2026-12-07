@@ -87,7 +87,13 @@ class Context:
     but shares the runtime's heap and interrupt handler.
     """
 
-    def __init__(self, runtime: Runtime, *, timeout: float = 5.0) -> None:
+    def __init__(
+        self,
+        runtime: Runtime,
+        *,
+        timeout: float = 5.0,
+        propagate: tuple[type[BaseException], ...] = (),
+    ) -> None:
         if runtime._closed:
             raise QuickJSError("runtime is closed")
         self._runtime = runtime
@@ -113,6 +119,11 @@ class Context:
         # it via __cause__ on a synthesized HostError (the rare path
         # where JS hand-throws a HostError-named error).
         self._last_host_exception: BaseException | None = None
+        # Host exceptions of these types are control flow (e.g. a
+        # framework interrupt): the first one raised during an eval is
+        # re-raised when the eval ends, even if JS caught the rejection.
+        self._propagate = propagate
+        self._propagated: BaseException | None = None
 
         # Async machinery. _eval_async_in_flight is the
         # concurrent-eval guard — only one eval_async / await_promise
@@ -209,6 +220,7 @@ class Context:
             raise QuickJSError("context is closed")
 
         self._last_host_exception = None
+        self._propagated = None
         self._engine_ctx.take_sync_eval_hit_async_call()
         self._engine_ctx.set_in_sync_eval(True)
         deadline = time.monotonic() + self._timeout
@@ -236,7 +248,11 @@ class Context:
             self._runtime._deadline = None
         if self._engine_ctx.take_sync_eval_hit_async_call():
             raise sync_eval_handle_async_call_error()
-        return Handle(self, inner)
+        handle = Handle(self, inner)
+        if self._propagated is not None:
+            handle.dispose()
+            self._raise_propagated()
+        return handle
 
     def eval(
         self,
@@ -263,6 +279,7 @@ class Context:
         # __cause__ on an unrelated later HostError. Preserves the
         # implementation tripwire test_swallowed_host_raise_does_not_leak_cause.
         self._last_host_exception = None
+        self._propagated = None
         # Clear any stale sync-eval-hit-async-call flag left
         # from a prior eval that itself raised before consuming it.
         self._engine_ctx.take_sync_eval_hit_async_call()
@@ -302,6 +319,8 @@ class Context:
         # host result.
         if self._engine_ctx.take_sync_eval_hit_async_call():
             raise sync_eval_async_call_error()
+        if self._propagated is not None:
+            self._raise_propagated()
         return result
 
     def create_snapshot(self) -> Snapshot:
@@ -353,7 +372,10 @@ class Context:
 
         JS-visible behavior is unaffected: this only runs when a
         rejection has bubbled past JS try/catch to the eval boundary.
+        A pending ``propagate`` exception wins over whatever JS threw.
         """
+        if self._propagated is not None:
+            self._raise_propagated()
         if (
             name == "HostError"
             and message == _HOST_ERROR_SANITIZED_MESSAGE
@@ -371,6 +393,16 @@ class Context:
             raise original from None
         classified = self._classify_jserror(name, message, stack, deadline)
         raise classified from classified.__cause__
+
+    def _raise_propagated(self) -> NoReturn:
+        """Re-raise the ``propagate`` exception a host fn raised during
+        this eval. JS may have caught its rejection; it still ends the eval.
+        """
+        exc = self._propagated
+        assert exc is not None
+        self._propagated = None
+        self._last_host_exception = None
+        raise exc from None
 
     def _classify_jserror(
         self,
@@ -626,6 +658,7 @@ class Context:
                 "workloads"
             )
         self._last_host_exception = None
+        self._propagated = None
         # Timeout semantics: per-call override or context default.
         if timeout is not None:
             deadline = time.monotonic() + timeout
@@ -746,6 +779,8 @@ class Context:
                     # the traceback and keep the handle alive until
                     # cyclic GC collects the exception.
                     if not handle._require_live().is_promise():
+                        if self._propagated is not None:
+                            self._raise_propagated()
                         fast = handle
                         handle = None  # transferred to caller
                         return fast
@@ -759,6 +794,8 @@ class Context:
 
                             # Step 3: fulfilled → return result.
                             if state == 1:
+                                if self._propagated is not None:
+                                    self._raise_propagated()
                                 result_handle = Handle(
                                     self,
                                     self._engine_ctx.promise_result(handle._require_live()),
@@ -882,6 +919,9 @@ class Context:
 
         # Reached only on absorption.
         assert absorbed_handle is not None
+        if self._propagated is not None:
+            absorbed_handle.dispose()
+            self._raise_propagated()
         return absorbed_handle
 
     def _raise_from_reason_handle(self, reason: Handle, deadline: float | None) -> None:
@@ -1012,7 +1052,7 @@ class Context:
                     # that name and message, like a JS throw.
                     err_name, err_message = exc.name, exc.message
                 else:
-                    self._last_host_exception = exc
+                    self._stash_host_exception(exc)
                     # Stable sanitized payload for the JS-visible rejection;
                     # the side-channel carries the original for re-raise at
                     # the eval boundary if JS doesn't catch.
@@ -1088,5 +1128,10 @@ class Context:
             if type(exc) is JSError:
                 # Opt-in: a host fn raising JSError throws exactly that in JS.
                 raise _engine.JSError(exc.name, exc.message, None) from None
-            self._last_host_exception = exc
+            self._stash_host_exception(exc)
             raise _engine.JSError("HostError", _HOST_ERROR_SANITIZED_MESSAGE, None) from None
+
+    def _stash_host_exception(self, exc: BaseException) -> None:
+        self._last_host_exception = exc
+        if self._propagated is None and isinstance(exc, self._propagate):
+            self._propagated = exc
