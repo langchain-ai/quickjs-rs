@@ -105,6 +105,31 @@ with Runtime() as rt, rt.new_context() as ctx:
         #> amount 500 exceeds the card limit
 ```
 
+Some exceptions are control flow, not failures: a framework's signal to pause the run, for example. A script that
+catches every error would swallow them. List those types in `new_context(propagate=...)`: the first one a host
+function raises ends the eval with that exception when the eval returns, even if the script caught it.
+
+```python
+from quickjs_rs import Runtime
+
+
+class Pause(Exception):
+    pass
+
+
+with Runtime() as rt, rt.new_context(propagate=(Pause,)) as ctx:
+
+    @ctx.function
+    def checkpoint() -> None:
+        raise Pause("waiting for approval")
+
+    try:
+        ctx.eval("try { checkpoint() } catch (e) {} 'done'")
+    except Pause as e:
+        print(e)
+        #> waiting for approval
+```
+
 To tell the script what went wrong, raise `JSError(name, message)`. The script receives an `Error` with exactly that
 name and message, and an uncaught one raises `JSError` from the eval like any script error. This works the same way for
 `async def` functions.
